@@ -2,6 +2,7 @@ const TimeRecord = require('../models/TimeRecord');
 const User = require('../models/User');
 const LeaveRequest = require('../models/LeaveRequest');
 const { generateTimeRecordPDF } = require('../../utils/timeRecordPdf');
+const { EMPRESA_CONFIG } = require('../../config/empresa');
 
 // Helper para obtener la fecha 'YYYY-MM-DD' en la zona horaria de España
 const getMadridDateString = (date = new Date()) => {
@@ -18,25 +19,172 @@ const formatMadridTime = (date) => {
   }).format(new Date(date));
 };
 
+// Extrae partes numéricas de fecha/hora en zona horaria Europe/Madrid
+const getMadridDateParts = (date = new Date()) => {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Madrid',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  });
+  const parts = {};
+  formatter.formatToParts(new Date(date)).forEach((p) => {
+    if (p.type !== 'literal') {
+      parts[p.type] = parseInt(p.value, 10);
+    }
+  });
+  return {
+    year: parts.year,
+    month: parts.month,
+    day: parts.day,
+    hour: parts.hour === 24 ? 0 : parts.hour,
+    minute: parts.minute,
+    second: parts.second
+  };
+};
+
+// Construye un objeto Date exacto para una fecha 'YYYY-MM-DD' y hora local en Europe/Madrid (maneja CET/CEST y servidores UTC)
+const createMadridDate = (fechaStr, hour = 16, minute = 0, second = 0) => {
+  const [year, month, day] = fechaStr.split('-').map(Number);
+  const targetUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+
+  const probe1 = getMadridDateParts(new Date(targetUtc));
+  const madridAsUtc1 = Date.UTC(probe1.year, probe1.month - 1, probe1.day, probe1.hour, probe1.minute, probe1.second);
+  let candidate = new Date(targetUtc - (madridAsUtc1 - targetUtc));
+
+  const probe2 = getMadridDateParts(candidate);
+  const madridAsUtc2 = Date.UTC(probe2.year, probe2.month - 1, probe2.day, probe2.hour, probe2.minute, probe2.second);
+  if (madridAsUtc2 !== targetUtc) {
+    candidate = new Date(candidate.getTime() + (targetUtc - madridAsUtc2));
+  }
+  return candidate;
+};
+
+const parseHHMMToMinutes = (hhmm) => {
+  const [h, m] = String(hhmm || '00:00').split(':').map(Number);
+  return (h || 0) * 60 + (m || 0);
+};
+
+// Devuelve el horario normalizado del usuario (fallback: continua 08:00 - 16:00)
+const getHorarioUsuario = (user) => {
+  const tramosRaw = Array.isArray(user?.horario?.tramos) ? user.horario.tramos : [];
+  const tramosValidos = tramosRaw
+    .filter((t) => t && /^\d{2}:\d{2}$/.test(t.inicio) && /^\d{2}:\d{2}$/.test(t.fin))
+    .map((t) => ({ inicio: t.inicio, fin: t.fin }))
+    .sort((a, b) => parseHHMMToMinutes(a.inicio) - parseHHMMToMinutes(b.inicio));
+
+  if (tramosValidos.length === 0) {
+    return {
+      tipoJornada: 'continua',
+      tramos: [{ inicio: '08:00', fin: '16:00' }]
+    };
+  }
+
+  return {
+    tipoJornada: user?.horario?.tipoJornada || (tramosValidos.length > 1 ? 'partida' : 'continua'),
+    tramos: tramosValidos
+  };
+};
+
+// Determina la hora teórica de fin de tramo para una jornada/tramo abierto en fechaStr
+const resolverFinTramoTeorico = (user, fechaStr, referenciaTimestamp) => {
+  const horario = getHorarioUsuario(user);
+  const tramos = horario.tramos;
+  let tramoElegido = tramos[tramos.length - 1];
+
+  if (tramos.length === 1) {
+    tramoElegido = tramos[0];
+  } else {
+    const refParts = getMadridDateParts(referenciaTimestamp);
+    const refMin = refParts.hour * 60 + refParts.minute;
+
+    tramoElegido = tramos[tramos.length - 1];
+    for (let i = 0; i < tramos.length - 1; i++) {
+      const finActual = parseHHMMToMinutes(tramos[i].fin);
+      const inicioSiguiente = parseHHMMToMinutes(tramos[i + 1].inicio);
+      const frontera = Math.max(finActual, Math.floor((finActual + inicioSiguiente) / 2));
+      if (refMin < frontera) {
+        tramoElegido = tramos[i];
+        break;
+      }
+    }
+  }
+
+  const [finH, finM] = tramoElegido.fin.split(':').map(Number);
+  const finDate = createMadridDate(fechaStr, finH, finM, 0);
+
+  return {
+    tipoJornada: horario.tipoJornada,
+    tramo: tramoElegido,
+    finHoraStr: tramoElegido.fin,
+    finDate
+  };
+};
+
+// Evalúa si una ENTRADA se realiza fuera del horario asignado (margen 30 min antes del inicio hasta fin de tramo)
+const evaluarEntradaFueraDeHorario = (user, timestamp) => {
+  const horario = getHorarioUsuario(user);
+  const parts = getMadridDateParts(timestamp);
+  const entradaMin = parts.hour * 60 + parts.minute;
+  const MARGEN_ANTES_MIN = 30;
+
+  const dentroDeAlgunTramo = horario.tramos.some((t) => {
+    const inicioMin = parseHHMMToMinutes(t.inicio) - MARGEN_ANTES_MIN;
+    const finMin = parseHHMMToMinutes(t.fin);
+    return entradaMin >= inicioMin && entradaMin <= finMin;
+  });
+
+  return {
+    fueraDeHorario: !dentroDeAlgunTramo,
+    horarioTexto: horario.tramos.map((t) => `${t.inicio}-${t.fin}`).join(' / ')
+  };
+};
+
+// Limpia el aviso automático de entrada fuera de horario en observaciones
+const limpiarAvisoFueraHorarioObs = (obs) => {
+  return String(obs || '')
+    .replace(/(?:\s*\|\s*)?Entrada fuera de horario habitual \(Turno asignado: [^)]+\)/g, '')
+    .replace(/^\s*\|\s*|\s*\|\s*$/g, '')
+    .trim();
+};
+
 /**
- * Función auxiliar para agrupar registros por jornada y calcular:
+ * Función auxiliar para agrupar registros por jornada (empleado + fecha) y calcular:
  * - Hora de entrada
  * - Hora inicio y fin de pausas
  * - Hora de salida
  * - Horas ordinarias (hasta 8h/día)
  * - Horas extraordinarias (exceso sobre 8h/día)
- * - Horas totales
+ * - Horas totales y duración de pausas
  */
 const calcularJornadas = (registros, permisosAprobados = []) => {
-  // Agrupar registros por día 'YYYY-MM-DD'
-  const agrupadoPorDia = {};
+  // Agrupar registros por (usuarioId + '_' + fecha 'YYYY-MM-DD') para no mezclar empleados en vista global
+  const agrupadoPorEmpleadoDia = {};
 
   registros.forEach((reg) => {
+    const userObj = reg.usuario && typeof reg.usuario === 'object' ? reg.usuario : null;
+    const nombreSnapshot = (reg.usuarioNombre || '').trim();
+    const uId = userObj?._id
+      ? String(userObj._id)
+      : (reg.usuario ? String(reg.usuario) : `huerfano__${nombreSnapshot || 'eliminado'}`);
     const f = reg.fecha;
-    if (!agrupadoPorDia[f]) {
-      agrupadoPorDia[f] = [];
+    const clave = `${uId}__${f}`;
+    if (!agrupadoPorEmpleadoDia[clave]) {
+      agrupadoPorEmpleadoDia[clave] = {
+        usuarioId: uId,
+        usuario: userObj,
+        usuarioNombreSnapshot: nombreSnapshot,
+        usuarioDniSnapshot: (reg.usuarioDni || '').trim(),
+        esHuerfano: !userObj,
+        fecha: f,
+        registros: []
+      };
     }
-    agrupadoPorDia[f].push(reg);
+    agrupadoPorEmpleadoDia[clave].registros.push(reg);
   });
 
   const diasCalculados = [];
@@ -57,27 +205,45 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
     }
   });
 
-  // Ordenar días con registros cronológicamente
-  const fechasOrdenadas = Object.keys(agrupadoPorDia).sort();
+  // Ordenar grupos cronológicamente por fecha y luego por nombre
+  const clavesOrdenadas = Object.keys(agrupadoPorEmpleadoDia).sort((a, b) => {
+    const ga = agrupadoPorEmpleadoDia[a];
+    const gb = agrupadoPorEmpleadoDia[b];
+    const cmpFecha = ga.fecha.localeCompare(gb.fecha);
+    if (cmpFecha !== 0) return cmpFecha;
+    return (ga.usuario?.nombre || ga.usuarioNombreSnapshot || 'Empleado eliminado')
+      .localeCompare(gb.usuario?.nombre || gb.usuarioNombreSnapshot || 'Empleado eliminado');
+  });
 
-  fechasOrdenadas.forEach((fechaStr) => {
-    const regsDelDia = agrupadoPorDia[fechaStr].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+  clavesOrdenadas.forEach((clave) => {
+    const grupo = agrupadoPorEmpleadoDia[clave];
+    const fechaStr = grupo.fecha;
+    const regsDelDia = grupo.registros.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
     let primeraEntrada = null;
     let ultimaSalida = null;
     let primeraPausaInicio = null;
     let primeraPausaFin = null;
     let tieneManual = false;
+    let tieneCierreAutomatico = false;
+    let tieneEntradaFueraHorario = false;
     let tieneGeo = false;
 
-    // Calcular tiempo efectivo de trabajo
+    // Calcular tiempo efectivo de trabajo y tiempo de pausa
     let minutosTrabajados = 0;
+    let minutosPausa = 0;
     let entradaActual = null;
     let pausaActual = null;
 
     regsDelDia.forEach((r) => {
       if (r.origen === 'manual_admin' || (r.auditTrail && r.auditTrail.length > 0)) {
         tieneManual = true;
+      }
+      if (r.origen === 'cierre_automatico') {
+        tieneCierreAutomatico = true;
+      }
+      if (r.fueraDeHorario) {
+        tieneEntradaFueraHorario = true;
       }
       if (r.geolocalizacion && r.geolocalizacion.capturada) {
         tieneGeo = true;
@@ -95,13 +261,20 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
         pausaActual = new Date(r.timestamp);
       } else if (r.tipo === 'PAUSA_FIN') {
         if (!primeraPausaFin) primeraPausaFin = r.timestamp;
-        pausaActual = null;
+        if (pausaActual) {
+          minutosPausa += Math.max(0, (new Date(r.timestamp) - pausaActual) / (1000 * 60));
+          pausaActual = null;
+        }
         entradaActual = new Date(r.timestamp);
       } else if (r.tipo === 'SALIDA') {
         ultimaSalida = r.timestamp;
         if (entradaActual) {
           minutosTrabajados += (new Date(r.timestamp) - entradaActual) / (1000 * 60);
           entradaActual = null;
+        }
+        if (pausaActual) {
+          minutosPausa += Math.max(0, (new Date(r.timestamp) - pausaActual) / (1000 * 60));
+          pausaActual = null;
         }
       }
     });
@@ -118,14 +291,25 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
 
     diasCalculados.push({
       fecha: fechaStr,
+      usuarioId: grupo.usuarioId,
+      usuarioNombre: grupo.usuario?.nombre || grupo.usuarioNombreSnapshot || 'Empleado eliminado',
+      usuarioDni: grupo.usuario?.dni || grupo.usuarioDniSnapshot || '',
+      usuarioRol: grupo.usuario?.rol || 'operario',
+      usuarioActivo: grupo.usuario ? grupo.usuario.activo !== false : false,
+      esHuerfano: grupo.esHuerfano,
+      usuarioHorario: getHorarioUsuario(grupo.usuario),
       entrada: formatMadridTime(primeraEntrada),
       pausaInicio: formatMadridTime(primeraPausaInicio),
       pausaFin: formatMadridTime(primeraPausaFin),
       salida: formatMadridTime(ultimaSalida),
+      minutosPausa: Math.round(minutosPausa),
+      horasPausa: Math.max(0, minutosPausa / 60),
       horasOrdinarias: horasOrdinariasDia,
       horasExtra: horasExtraDia,
       totalHoras: horasTotalesDia,
       manual: tieneManual,
+      cierreAutomatico: tieneCierreAutomatico,
+      tieneEntradaFueraHorario,
       geolocalizacion: tieneGeo,
       esVacaciones: Boolean(tienePermisoHoy),
       tipoPermiso: tienePermisoHoy ? `${tienePermisoHoy.tipo} (Ausencia Justificada)` : null,
@@ -144,10 +328,13 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
         pausaInicio: '--:--',
         pausaFin: '--:--',
         salida: perm.tipo,
+        minutosPausa: 0,
+        horasPausa: 0,
         horasOrdinarias: 0,
         horasExtra: 0,
         totalHoras: 0,
         manual: false,
+        cierreAutomatico: false,
         geolocalizacion: false,
         esVacaciones: true,
         tipoPermiso: `${perm.tipo} (Ausencia Justificada)`,
@@ -174,7 +361,7 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
 const punch = async (req, res) => {
   try {
     const usuarioId = req.user._id;
-    const { tipo, geolocalizacion, observaciones, fechaManual, horaManual } = req.body;
+    const { tipo, geolocalizacion, observaciones, cierrePendiente } = req.body;
 
     const tiposValidos = ['ENTRADA', 'PAUSA_INICIO', 'PAUSA_FIN', 'SALIDA'];
     if (!tipo || !tiposValidos.includes(tipo)) {
@@ -184,42 +371,101 @@ const punch = async (req, res) => {
     }
 
     const now = new Date();
+    const fechaHoy = getMadridDateString(now);
     let timestamp = now;
-    let fecha = getMadridDateString(now);
+    let fecha = fechaHoy;
     let origen = 'dispositivo';
     let localObservaciones = observaciones || '';
+    let direccionAproxExtra = '';
+    let cierreAutomaticoInfo = null;
+    let fueraDeHorarioFlag = false;
+    let horarioTextoInfo = '';
 
-    // Lógica para cierre de jornada anterior (PENDIENTE_CIERRE_ANTERIOR)
-    if (tipo === 'SALIDA' && fechaManual && horaManual) {
-      // Construir el timestamp combinando la fecha del olvido y la hora indicada
-      const [year, month, day] = fechaManual.split('-').map(Number);
-      const [hours, minutes] = horaManual.split(':').map(Number);
-      
-      timestamp = new Date(year, month - 1, day, hours, minutes);
-      fecha = fechaManual;
-      origen = 'manual_operario';
-      localObservaciones = observaciones || 'Cierre de jornada anterior olvidado';
+    const usuarioDoc = await User.findById(usuarioId).select('horario nombre dni');
+    const ultimoRegistro = await TimeRecord.findOne({ usuario: usuarioId }).sort({ timestamp: -1 });
 
-      // Validaciones de seguridad legal
-      const ultimoRegistro = await TimeRecord.findOne({ usuario: usuarioId }).sort({ timestamp: -1 });
-      
+    // Caso 1: Cierre automático de jornada abierta de un día anterior (PENDIENTE_CIERRE_ANTERIOR)
+    if (tipo === 'SALIDA' && (cierrePendiente || (ultimoRegistro && ultimoRegistro.tipo !== 'SALIDA' && ultimoRegistro.fecha !== fechaHoy))) {
       if (!ultimoRegistro || ultimoRegistro.tipo === 'SALIDA') {
-        return res.status(400).json({ message: 'No hay ninguna jornada abierta para cerrar.' });
+        return res.status(400).json({ message: 'No hay ninguna jornada pendiente abierta para cerrar.' });
       }
 
-      if (timestamp <= ultimoRegistro.timestamp) {
-        return res.status(400).json({ 
-          message: `La hora de salida no puede ser anterior o igual a la de entrada (${formatMadridTime(ultimoRegistro.timestamp)}).` 
-        });
+      const fechaOriginal = ultimoRegistro.fecha;
+      const entradaDelTramo = await TimeRecord.findOne({
+        usuario: usuarioId,
+        fecha: fechaOriginal,
+        tipo: 'ENTRADA',
+        timestamp: { $lte: ultimoRegistro.timestamp }
+      }).sort({ timestamp: -1 });
+
+      const refTimestamp = entradaDelTramo ? entradaDelTramo.timestamp : ultimoRegistro.timestamp;
+      const { finHoraStr, finDate } = resolverFinTramoTeorico(usuarioDoc, fechaOriginal, refTimestamp);
+
+      // Salvaguarda: nunca registrar salida anterior/igual al último registro ni en el futuro
+      if (finDate > ultimoRegistro.timestamp && finDate <= now) {
+        timestamp = finDate;
+      } else {
+        const finDia = createMadridDate(fechaOriginal, 23, 59, 0);
+        const candidato = finDia > ultimoRegistro.timestamp
+          ? finDia
+          : new Date(ultimoRegistro.timestamp.getTime() + 60 * 1000);
+        timestamp = candidato <= now ? candidato : now;
       }
 
-      if (timestamp > now) {
-        return res.status(400).json({ message: 'No puedes registrar una salida en el futuro.' });
+      const horaFinalMadrid = formatMadridTime(timestamp);
+      fecha = fechaOriginal;
+      origen = 'cierre_automatico';
+      localObservaciones = observaciones || `Cierre automático a las ${horaFinalMadrid} por olvido de fichaje de salida (fin de tramo teórico ${finHoraStr})`;
+      direccionAproxExtra = `Cierre automático fin de tramo (${horaFinalMadrid})`;
+      cierreAutomaticoInfo = { fecha: fechaOriginal, hora: horaFinalMadrid, motivo: 'pendiente_dia_anterior' };
+    }
+    // Caso 2: Cierre tardío el mismo día (solo si supera el margen de cortesía de 45 min tras el fin del tramo)
+    else if (tipo === 'SALIDA' && ultimoRegistro && ultimoRegistro.tipo !== 'SALIDA' && ultimoRegistro.fecha === fechaHoy) {
+      const entradaDelTramo = await TimeRecord.findOne({
+        usuario: usuarioId,
+        fecha: fechaHoy,
+        tipo: 'ENTRADA',
+        timestamp: { $lte: ultimoRegistro.timestamp }
+      }).sort({ timestamp: -1 });
+
+      const refTimestamp = entradaDelTramo ? entradaDelTramo.timestamp : ultimoRegistro.timestamp;
+      const { finHoraStr, finDate } = resolverFinTramoTeorico(usuarioDoc, fechaHoy, refTimestamp);
+
+      const MARGEN_CORTESIA_SALIDA_MIN = 45;
+      const limiteCortesiaSalida = new Date(finDate.getTime() + MARGEN_CORTESIA_SALIDA_MIN * 60 * 1000);
+
+      if (now > limiteCortesiaSalida && ultimoRegistro.timestamp < finDate) {
+        timestamp = finDate;
+        fecha = fechaHoy;
+        origen = 'cierre_automatico';
+        localObservaciones = observaciones || `Cierre automático a las ${finHoraStr} (fin de tramo teórico por salida tardía)`;
+        direccionAproxExtra = `Cierre automático fin de tramo (${finHoraStr})`;
+        cierreAutomaticoInfo = { fecha: fechaHoy, hora: finHoraStr, motivo: 'cierre_tardio_mismo_dia' };
+      }
+    }
+    // Salvaguarda adicional: si intenta iniciar ENTRADA teniendo una jornada pendiente de día anterior sin haber pulsado cerrar
+    else if (tipo === 'ENTRADA' && ultimoRegistro && ultimoRegistro.tipo !== 'SALIDA' && ultimoRegistro.fecha !== fechaHoy) {
+      return res.status(409).json({
+        message: `Tienes una jornada pendiente de cierre del día ${ultimoRegistro.fecha}. Pulsa primero el botón de cierre automático para habilitar tu jornada de hoy.`
+      });
+    }
+
+    // Control de ENTRADA fuera de horario habitual (no bloquea urgencias, pero deja aviso para administración)
+    if (tipo === 'ENTRADA') {
+      const evalHorario = evaluarEntradaFueraDeHorario(usuarioDoc, timestamp);
+      if (evalHorario.fueraDeHorario) {
+        fueraDeHorarioFlag = true;
+        horarioTextoInfo = evalHorario.horarioTexto;
+        const avisoTexto = `Entrada fuera de horario habitual (Turno asignado: ${evalHorario.horarioTexto})`;
+        localObservaciones = localObservaciones ? `${localObservaciones} | ${avisoTexto}` : avisoTexto;
       }
     }
 
     const nuevoFichaje = new TimeRecord({
       usuario: usuarioId,
+      usuarioNombre: usuarioDoc?.nombre || req.user.nombre || '',
+      usuarioDni: usuarioDoc?.dni || req.user.dni || '',
+      fueraDeHorario: fueraDeHorarioFlag,
       tipo,
       timestamp,
       fecha,
@@ -228,7 +474,7 @@ const punch = async (req, res) => {
         longitud: geolocalizacion?.longitud || null,
         precision: geolocalizacion?.precision || null,
         capturada: Boolean(geolocalizacion?.latitud && geolocalizacion?.longitud),
-        direccionAprox: geolocalizacion?.direccionAprox || (fechaManual ? 'Cierre manual de jornada anterior' : '')
+        direccionAprox: geolocalizacion?.direccionAprox || direccionAproxExtra
       },
       dispositivo: req.headers['user-agent'] || 'Dispositivo Móvil / Web',
       origen,
@@ -237,9 +483,18 @@ const punch = async (req, res) => {
 
     await nuevoFichaje.save();
 
+    let message = `Fichaje de ${tipo} registrado con éxito`;
+    if (cierreAutomaticoInfo) {
+      message = `Jornada del ${cierreAutomaticoInfo.fecha} cerrada automáticamente a las ${cierreAutomaticoInfo.hora}.`;
+    } else if (fueraDeHorarioFlag) {
+      message = `Entrada registrada con aviso: fuera de tu horario habitual (${horarioTextoInfo}).`;
+    }
+
     return res.status(201).json({
-      message: fechaManual ? 'Jornada anterior cerrada correctamente' : `Fichaje de ${tipo} registrado con éxito`,
-      fichaje: nuevoFichaje
+      message,
+      fichaje: nuevoFichaje,
+      cierreAutomatico: cierreAutomaticoInfo,
+      fueraDeHorario: fueraDeHorarioFlag
     });
   } catch (error) {
     console.error('Error al registrar fichaje:', error);
@@ -259,6 +514,9 @@ const getCurrentStatus = async (req, res) => {
     const now = new Date();
     const fechaHoy = getMadridDateString(now);
 
+    const usuarioDoc = await User.findById(usuarioId).select('horario');
+    const horarioUsuario = getHorarioUsuario(usuarioDoc);
+
     // Obtener el último registro absoluto del usuario para detectar jornadas abiertas de días anteriores
     const ultimoRegistroAbsoluto = await TimeRecord.findOne({ usuario: usuarioId }).sort({ timestamp: -1 });
 
@@ -270,11 +528,40 @@ const getCurrentStatus = async (req, res) => {
     }).sort({ timestamp: 1 });
 
     if (ultimoRegistroAbsoluto) {
-      // 1. Detectar si hay un fichaje abierto de un día anterior (Bloqueo legal)
+      // 1. Detectar si hay un fichaje abierto de un día anterior (PENDIENTE_CIERRE_ANTERIOR)
       if (ultimoRegistroAbsoluto.tipo !== 'SALIDA' && ultimoRegistroAbsoluto.fecha !== fechaHoy) {
+        const entradaDelTramo = await TimeRecord.findOne({
+          usuario: usuarioId,
+          fecha: ultimoRegistroAbsoluto.fecha,
+          tipo: 'ENTRADA',
+          timestamp: { $lte: ultimoRegistroAbsoluto.timestamp }
+        }).sort({ timestamp: -1 });
+
+        const refTs = entradaDelTramo ? entradaDelTramo.timestamp : ultimoRegistroAbsoluto.timestamp;
+        const { finHoraStr, finDate, tipoJornada } = resolverFinTramoTeorico(
+          usuarioDoc,
+          ultimoRegistroAbsoluto.fecha,
+          refTs
+        );
+
+        let horaCierreEfectiva = finHoraStr;
+        if (finDate <= ultimoRegistroAbsoluto.timestamp) {
+          const finDia = createMadridDate(ultimoRegistroAbsoluto.fecha, 23, 59, 0);
+          const fallbackTs = finDia > ultimoRegistroAbsoluto.timestamp
+            ? finDia
+            : new Date(ultimoRegistroAbsoluto.timestamp.getTime() + 60 * 1000);
+          horaCierreEfectiva = formatMadridTime(fallbackTs);
+        }
+
         return res.json({
           estado: 'PENDIENTE_CIERRE_ANTERIOR',
           ultimoRegistro: ultimoRegistroAbsoluto,
+          cierreAutomaticoPrevisto: {
+            fecha: ultimoRegistroAbsoluto.fecha,
+            hora: horaCierreEfectiva,
+            tipoJornada
+          },
+          horario: horarioUsuario,
           registrosHoy: [],
           minutosTrabajadosHoy: 0,
           horasTrabajadasHoy: "0.00"
@@ -329,6 +616,7 @@ const getCurrentStatus = async (req, res) => {
     return res.json({
       estado,
       ultimoRegistro,
+      horario: horarioUsuario,
       registrosHoy,
       minutosTrabajadosHoy: Math.round(minutosHoy),
       horasTrabajadasHoy: (minutosHoy / 60).toFixed(2),
@@ -390,12 +678,13 @@ const getAllRecords = async (req, res) => {
     }
 
     const registros = await TimeRecord.find(filtro)
-      .populate('usuario', 'nombre dni rol')
+      .populate('usuario', 'nombre dni rol horario activo')
       .populate('auditTrail.modificadoPor', 'nombre rol')
       .sort({ timestamp: -1 });
 
     // Cálculo consolidado de horas si se filtra por usuario concreto o en general
     const calculo = calcularJornadas(registros);
+    const totalHuerfanos = registros.filter((r) => !r.usuario).length;
 
     // Consultar permisos y vacaciones aprobadas para el período
     const filtroLeave = { estado: 'APROBADA' };
@@ -412,6 +701,7 @@ const getAllRecords = async (req, res) => {
 
     return res.json({
       totalRegistros: registros.length,
+      totalHuerfanos,
       resumen: calculo,
       registros,
       permisosAprobados
@@ -431,7 +721,7 @@ const getAllRecords = async (req, res) => {
 const createManualRecord = async (req, res) => {
   try {
     const adminUser = req.user;
-    const { usuarioId, tipo, timestamp, fecha, observaciones, motivo } = req.body;
+    const { usuarioId, tipo, timestamp, fecha, hora, observaciones, motivo } = req.body;
 
     if (!motivo || !motivo.trim()) {
       return res.status(400).json({
@@ -448,11 +738,17 @@ const createManualRecord = async (req, res) => {
       return res.status(404).json({ message: 'Trabajador no encontrado.' });
     }
 
-        const fechaFichaje = timestamp ? new Date(timestamp) : new Date();
+    let fechaFichaje = timestamp ? new Date(timestamp) : new Date();
+    if (fecha && hora && /^\d{4}-\d{2}-\d{2}$/.test(fecha) && /^\d{2}:\d{2}$/.test(hora)) {
+      const [h, m] = hora.split(':').map(Number);
+      fechaFichaje = createMadridDate(fecha, h, m, 0);
+    }
     const fechaStr = getMadridDateString(fechaFichaje); // Forzar sincronización para evitar bug de horas a 0
 
     const nuevoFichaje = new TimeRecord({
       usuario: usuarioId,
+      usuarioNombre: trabajador.nombre || '',
+      usuarioDni: trabajador.dni || '',
       tipo,
       timestamp: fechaFichaje,
       fecha: fechaStr,
@@ -500,7 +796,7 @@ const updateRecord = async (req, res) => {
   try {
     const adminUser = req.user;
     const { id } = req.params;
-    const { tipo, timestamp, fecha, observaciones, motivo } = req.body;
+    const { tipo, timestamp, fecha, hora, observaciones, motivo } = req.body;
 
     if (!motivo || !motivo.trim()) {
       return res.status(400).json({
@@ -518,24 +814,57 @@ const updateRecord = async (req, res) => {
       tipo: record.tipo,
       timestamp: record.timestamp,
       fecha: record.fecha,
-      observaciones: record.observaciones
+      observaciones: record.observaciones,
+      fueraDeHorario: Boolean(record.fueraDeHorario)
     };
 
-        const nuevosValores = {};
+    const nuevosValores = {};
     if (tipo) {
       record.tipo = tipo;
       nuevosValores.tipo = tipo;
     }
-    if (timestamp) {
-      const d = new Date(timestamp);
-      record.timestamp = d;
-      record.fecha = getMadridDateString(d); // Forzar sincronización para evitar bug de horas a 0
-      nuevosValores.timestamp = d;
+
+    let nuevoTimestamp = null;
+    if (fecha && hora && /^\d{4}-\d{2}-\d{2}$/.test(fecha) && /^\d{2}:\d{2}$/.test(hora)) {
+      const [h, m] = hora.split(':').map(Number);
+      nuevoTimestamp = createMadridDate(fecha, h, m, 0);
+    } else if (timestamp) {
+      nuevoTimestamp = new Date(timestamp);
+    }
+
+    if (nuevoTimestamp) {
+      record.timestamp = nuevoTimestamp;
+      record.fecha = getMadridDateString(nuevoTimestamp); // Forzar sincronización para evitar bug de horas a 0
+      nuevosValores.timestamp = nuevoTimestamp;
       nuevosValores.fecha = record.fecha;
     }
     if (observaciones !== undefined) {
       record.observaciones = observaciones;
-      nuevosValores.observaciones = observaciones;
+    }
+
+    // Reevaluar fueraDeHorario en zona Europe/Madrid según el turno del empleado
+    const trabajador = record.usuario ? await User.findById(record.usuario).select('horario') : null;
+    const obsLimpia = limpiarAvisoFueraHorarioObs(record.observaciones);
+
+    if (record.tipo === 'ENTRADA') {
+      const evalHorario = evaluarEntradaFueraDeHorario(trabajador, record.timestamp);
+      record.fueraDeHorario = evalHorario.fueraDeHorario;
+      if (evalHorario.fueraDeHorario) {
+        const avisoTexto = `Entrada fuera de horario habitual (Turno asignado: ${evalHorario.horarioTexto})`;
+        record.observaciones = obsLimpia ? `${obsLimpia} | ${avisoTexto}` : avisoTexto;
+      } else {
+        record.observaciones = obsLimpia;
+      }
+    } else {
+      record.fueraDeHorario = false;
+      record.observaciones = obsLimpia;
+    }
+
+    if (record.observaciones !== valoresAnteriores.observaciones) {
+      nuevosValores.observaciones = record.observaciones;
+    }
+    if (record.fueraDeHorario !== valoresAnteriores.fueraDeHorario) {
+      nuevosValores.fueraDeHorario = record.fueraDeHorario;
     }
 
     // Registrar en Audit Trail inalterable
@@ -574,6 +903,35 @@ const deleteRecord = async (req, res) => {
 };
 
 // =========================================================================
+// 7B. LIMPIAR REGISTROS HUÉRFANOS (SOLO REGISTROS CUYO USUARIO FUE BORRADO FÍSICAMENTE)
+// =========================================================================
+const cleanOrphanRecords = async (req, res) => {
+  try {
+    const existingUserIds = await User.distinct('_id');
+    const result = await TimeRecord.deleteMany({
+      $or: [
+        { usuario: null },
+        { usuario: { $exists: false } },
+        { usuario: { $nin: existingUserIds } }
+      ]
+    });
+
+    return res.json({
+      message: result.deletedCount > 0
+        ? `🧹 Se han eliminado ${result.deletedCount} registro(s) huérfano(s) sin empleado en base de datos.`
+        : 'No se encontraron registros huérfanos para limpiar.',
+      deletedCount: result.deletedCount
+    });
+  } catch (error) {
+    console.error('Error al limpiar registros huérfanos:', error);
+    return res.status(500).json({
+      message: 'Error al limpiar registros huérfanos',
+      error: error.message
+    });
+  }
+};
+
+// =========================================================================
 // 8. EXPORTACIÓN LEGAL EN CSV / EXCEL
 // =========================================================================
 const exportCSV = async (req, res) => {
@@ -598,14 +956,14 @@ const exportCSV = async (req, res) => {
     // Cabecera CSV en formato estándar en España (separado por punto y coma, UTF-8 con BOM para Excel)
     let csv = '\uFEFF';
     csv += 'INFORME OFICIAL DE REGISTRO HORARIO (Real Decreto-ley 8/2019)\n';
-    csv += `Empresa: APG Instalaciones Eléctricas S.L.;CIF: B-88765432;Mes: ${mesConsultado}\n\n`;
+    csv += `Empresa: ${EMPRESA_CONFIG.nombre};CIF: ${EMPRESA_CONFIG.nif};Domicilio: ${EMPRESA_CONFIG.direccion};Mes: ${mesConsultado}\n\n`;
     csv += 'Fecha;Trabajador;DNI;Hora Entrada;Inicio Pausa;Fin Pausa;Hora Salida;Horas Ordinarias;Horas Extraordinarias;Total Horas;Geolocalización GPS;Modificado/Auditado;Motivo Última Modificación\n';
 
     calculo.dias.forEach((dia) => {
-      // Buscar información del trabajador en los registros del día
+      // Buscar información del trabajador en los registros del día (o snapshot si fue borrado físicamente)
       const primerReg = dia.registros && dia.registros[0];
-      const nombreTrabajador = primerReg?.usuario?.nombre || 'Varios / General';
-      const dniTrabajador = primerReg?.usuario?.dni || '-';
+      const nombreTrabajador = primerReg?.usuario?.nombre || primerReg?.usuarioNombre || dia.usuarioNombre || 'Empleado eliminado';
+      const dniTrabajador = primerReg?.usuario?.dni || primerReg?.usuarioDni || dia.usuarioDni || 'Sin DNI';
 
       const ultimoCambio = dia.registros.flatMap(r => r.auditTrail || []).slice(-1)[0];
       const motivoCambio = ultimoCambio ? `"${ultimoCambio.motivo.replace(/"/g, '""')}"` : 'Sin modificaciones';
@@ -628,7 +986,7 @@ const exportCSV = async (req, res) => {
     });
 
     csv += '\n';
-    csv += `;;;;;TOTALES MENSUALES:;${calculo.totalHorasOrdinarias.toFixed(2).replace('.', ',')};${calculo.totalHorasExtra.toFixed(2).replace('.', ',')};${calculo.totalHorasTrabajadas.toFixed(2).replace('.', ',')};;;\n`;
+    csv += `;;;;;;TOTALES MENSUALES:;${calculo.totalHorasOrdinarias.toFixed(2).replace('.', ',')};${calculo.totalHorasExtra.toFixed(2).replace('.', ',')};${calculo.totalHorasTrabajadas.toFixed(2).replace('.', ',')};;;\n`;
 
     const filename = `Registro_Horario_${mesConsultado}.csv`;
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -656,8 +1014,9 @@ const exportPDF = async (req, res) => {
 
     let trabajadorInfo = {
       nombre: 'Plantilla General',
-      dni: 'General',
-      rol: 'Operarios'
+      dni: 'Detallado por empleado en tabla',
+      rol: 'Operarios',
+      esGeneral: true
     };
 
     if (usuarioId && usuarioId !== 'todos') {
@@ -667,23 +1026,21 @@ const exportPDF = async (req, res) => {
         trabajadorInfo = {
           nombre: user.nombre,
           dni: user.dni || 'Sin DNI registrado',
-          rol: user.rol || 'operario'
+          rol: user.rol || 'operario',
+          esGeneral: false
         };
       }
     }
 
     const registros = await TimeRecord.find(filtro)
       .populate('usuario', 'nombre dni rol')
+      .populate('auditTrail.modificadoPor', 'nombre rol')
       .sort({ timestamp: 1 });
 
     const calculo = calcularJornadas(registros);
 
     const pdfBuffer = await generateTimeRecordPDF({
-      empresa: {
-        nombre: 'APG Instalaciones Eléctricas S.L.',
-        nif: 'B-88765432',
-        direccion: 'Calle Gran Vía 15, 28013 Madrid'
-      },
+      empresa: EMPRESA_CONFIG,
       trabajador: trabajadorInfo,
       mes: mesConsultado,
       resumen: calculo
@@ -710,6 +1067,7 @@ module.exports = {
   createManualRecord,
   updateRecord,
   deleteRecord,
+  cleanOrphanRecords,
   exportCSV,
   exportPDF
 };

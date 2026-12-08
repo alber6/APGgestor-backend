@@ -28,6 +28,10 @@ router.post('/login', async (req, res) => {
       return res.status(404).json({ message: 'Usuario no encontrado' });
     }
 
+    if (user.activo === false) {
+      return res.status(403).json({ message: 'Cuenta dada de baja. Contacta con la administración.' });
+    }
+
     // Comprobamos contraseña
     if (user.password !== password) {
       return res.status(401).json({ message: 'Contraseña incorrecta' });
@@ -43,7 +47,9 @@ router.post('/login', async (req, res) => {
       user: {
         _id: user._id, //ponemos _id para que coincida con mongo que está puesto de esa manera
         nombre: user.nombre,
-        rol: user.rol 
+        dni: user.dni || '',
+        rol: user.rol,
+        horario: user.horario
       }
     });
 

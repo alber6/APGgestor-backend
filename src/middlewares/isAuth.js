@@ -18,6 +18,10 @@ const isAuth = (allowedRoles = []) => {
             return res.status(401).json({ message: "Usuario no encontrado" });
         }
 
+        if (user.activo === false) {
+            return res.status(401).json({ message: "Usuario desactivado o dado de baja" });
+        }
+
         user.password = null;
         req.user = user;
 

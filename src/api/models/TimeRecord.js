@@ -16,6 +16,21 @@ const TimeRecordSchema = new mongoose.Schema({
         required: true,
         index: true
     },
+    // Snapshot inmutable del trabajador en el momento del fichaje (conservación legal)
+    usuarioNombre: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    usuarioDni: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    fueraDeHorario: {
+        type: Boolean,
+        default: false
+    },
     tipo: {
         type: String,
         enum: ['ENTRADA', 'PAUSA_INICIO', 'PAUSA_FIN', 'SALIDA'],
@@ -61,7 +76,7 @@ const TimeRecordSchema = new mongoose.Schema({
     },
         origen: {
         type: String,
-        enum: ['dispositivo', 'manual_admin', 'manual_operario'],
+        enum: ['dispositivo', 'manual_admin', 'manual_operario', 'cierre_automatico'],
         default: 'dispositivo'
     },
     observaciones: {

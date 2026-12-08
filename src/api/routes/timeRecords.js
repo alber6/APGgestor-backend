@@ -9,6 +9,7 @@ const {
   createManualRecord,
   updateRecord,
   deleteRecord,
+  cleanOrphanRecords,
   exportCSV,
   exportPDF
 } = require('../controllers/timeRecords');
@@ -24,6 +25,7 @@ router.get('/export/pdf', isAuth(['admin']), exportPDF);
 router.get('/', isAuth(['admin']), getAllRecords);
 router.post('/manual', isAuth(['admin']), createManualRecord);
 router.put('/:id', isAuth(['admin']), updateRecord);
+router.delete('/huerfanos', isAuth(['admin']), cleanOrphanRecords);
 router.delete('/:id', isAuth(['admin']), deleteRecord);
 
 module.exports = router;
