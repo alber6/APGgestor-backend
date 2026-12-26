@@ -13,7 +13,8 @@ const PartidaPresupuestoSchema = new mongoose.Schema({
 const AlertaMaterialSchema = new mongoose.Schema({
     texto: { type: String, required: true },
     fecha: { type: Date, default: Date.now },
-    atendida: { type: Boolean, default: false }
+    atendida: { type: Boolean, default: false },
+    operarioNombre: { type: String, default: 'Operario' }
 }, { _id: true });
 
 // definir el esquema de documentos (PDFs)
@@ -173,4 +174,4 @@ const JobSchema = new mongoose.Schema({
     timestamps: true
 });
 
-module.exports = mongoose.model('Job', JobSchema);
+module.exports = mongoose.model('Job', JobSchema);

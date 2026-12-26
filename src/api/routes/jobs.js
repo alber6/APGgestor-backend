@@ -30,8 +30,10 @@ router.get('/operator/:operatorId', attachUserIfAuth, jobs.getJobsByOperator);
 router.get('/:id', attachUserIfAuth, jobs.getJobById);
 router.patch('/:id', attachUserIfAuth, jobs.updateJob);
 router.put('/:id', attachUserIfAuth, jobs.updateJob);
+router.patch('/:jobId/material-request/:requestId', attachUserIfAuth, jobs.updateMaterialRequest);
+router.delete('/:jobId/material-request/:requestId', attachUserIfAuth, jobs.deleteMaterialRequest);
 router.post('/', attachUserIfAuth, jobs.createJob);
 router.delete('/:id', attachUserIfAuth, jobs.deleteJob);
 
 module.exports = router;
-
+

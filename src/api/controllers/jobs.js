@@ -101,6 +101,7 @@ const updateJob = async (req, res) => {
     const userRole = req.user?.rol || 'admin';
     const { 
       alertaMaterialTexto, 
+      alertaOperarioNombre,
       nuevoDocumento, 
       nuevaPartida, 
       ...updateFields 
@@ -111,7 +112,12 @@ const updateJob = async (req, res) => {
     // Si viene una nueva alerta de material solicitada por un operario
     if (alertaMaterialTexto) {
       updateQuery.$push = updateQuery.$push || {};
-      updateQuery.$push.alertasMaterial = { texto: alertaMaterialTexto, fecha: new Date(), atendida: false };
+      updateQuery.$push.alertasMaterial = { 
+        texto: alertaMaterialTexto, 
+        fecha: new Date(), 
+        atendida: false,
+        operarioNombre: alertaOperarioNombre || 'Operario'
+      };
     }
 
     // Si el admin sube un nuevo documento PDF
@@ -196,12 +202,51 @@ const deleteJob = async (req, res) => {
   }
 };
 
+// Marcar una alerta de material como atendida/pendiente
+const updateMaterialRequest = async (req, res) => {
+  try {
+    const { jobId, requestId } = req.params;
+    const { atendida } = req.body;
+
+    const updatedJob = await Job.findOneAndUpdate(
+      { _id: jobId, "alertasMaterial._id": requestId },
+      { $set: { "alertasMaterial.$.atendida": atendida } },
+      { new: true }
+    ).populate('cliente operario operarios');
+
+    if (!updatedJob) return res.status(404).json({ message: 'Alerta u obra no encontrada' });
+    res.json(updatedJob);
+  } catch (error) {
+    res.status(500).json({ message: 'Error al actualizar alerta', error: error.message });
+  }
+};
+
+// Eliminar una alerta de material permanentemente
+const deleteMaterialRequest = async (req, res) => {
+  try {
+    const { jobId, requestId } = req.params;
+
+    const updatedJob = await Job.findByIdAndUpdate(
+      jobId,
+      { $pull: { alertasMaterial: { _id: requestId } } },
+      { new: true }
+    ).populate('cliente operario operarios');
+
+    if (!updatedJob) return res.status(404).json({ message: 'Obra no encontrada' });
+    res.json(updatedJob);
+  } catch (error) {
+    res.status(500).json({ message: 'Error al eliminar alerta', error: error.message });
+  }
+};
+
 module.exports = {
   getJobs,
   getJobsByOperator,
   getJobById,
   updateJob,
+  updateMaterialRequest,
+  deleteMaterialRequest,
   createJob,
   deleteJob
 };
-
+
