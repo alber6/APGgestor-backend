@@ -212,7 +212,12 @@ const updateMaterialRequest = async (req, res) => {
       { _id: jobId, "alertasMaterial._id": requestId },
       { $set: { "alertasMaterial.$.atendida": atendida } },
       { new: true }
-    ).populate('cliente operario operarios');
+    )
+    .populate('cliente')
+    .populate('clienteFacturacion')
+    .populate('clienteUbicacion')
+    .populate('operario')
+    .populate('operarios');
 
     if (!updatedJob) return res.status(404).json({ message: 'Alerta u obra no encontrada' });
     res.json(updatedJob);
@@ -225,12 +230,27 @@ const updateMaterialRequest = async (req, res) => {
 const deleteMaterialRequest = async (req, res) => {
   try {
     const { jobId, requestId } = req.params;
+    const { texto } = req.query; // Fallback por texto para registros antiguos sin ID
+
+    let updateQuery;
+    if (requestId && requestId !== 'undefined') {
+      updateQuery = { $pull: { alertasMaterial: { _id: requestId } } };
+    } else if (texto) {
+      updateQuery = { $pull: { alertasMaterial: { texto: texto } } };
+    } else {
+      return res.status(400).json({ message: 'Se requiere ID o texto de la alerta para eliminar.' });
+    }
 
     const updatedJob = await Job.findByIdAndUpdate(
       jobId,
-      { $pull: { alertasMaterial: { _id: requestId } } },
+      updateQuery,
       { new: true }
-    ).populate('cliente operario operarios');
+    )
+    .populate('cliente')
+    .populate('clienteFacturacion')
+    .populate('clienteUbicacion')
+    .populate('operario')
+    .populate('operarios');
 
     if (!updatedJob) return res.status(404).json({ message: 'Obra no encontrada' });
     res.json(updatedJob);
