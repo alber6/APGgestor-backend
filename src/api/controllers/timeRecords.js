@@ -279,11 +279,13 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       }
     });
 
-        const excesoJornada = Math.max(0, horasTotalesDia - 8);
+            const horasTotalesReales = Math.max(0, minutosTrabajados / 60);
+    const horasOrdinariasDia = Math.min(8, horasTotalesReales);
+    const excesoJornada = Math.max(0, horasTotalesReales - 8);
 
     totalHorasOrdinarias += horasOrdinariasDia;
     totalHorasExtra += excesoJornada;
-    totalHorasTrabajadas += horasTotalesDia;
+    totalHorasTrabajadas += horasTotalesReales;
 
     const tienePermisoHoy = diasPermisoMap[fechaStr];
 
@@ -304,7 +306,7 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       horasPausa: Math.max(0, minutosPausa / 60),
       horasOrdinarias: horasOrdinariasDia,
       horasExtra: excesoJornada,
-      totalHoras: horasTotalesDia,
+      totalHoras: horasTotalesReales,
       manual: tieneManual,
       cierreAutomatico: tieneCierreAutomatico,
       tieneEntradaFueraHorario,
