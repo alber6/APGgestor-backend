@@ -79,9 +79,23 @@ const TimeRecordSchema = new mongoose.Schema({
         enum: ['dispositivo', 'manual_admin', 'manual_operario', 'cierre_automatico'],
         default: 'dispositivo'
     },
-    observaciones: {
+        observaciones: {
         type: String,
         trim: true,
+        default: ''
+    },
+    // Gestión administrativa de excesos de jornada (Modelo Híbrido)
+    estadoExceso: {
+        type: String,
+        enum: ['PENDIENTE', 'APROBADA', 'COMPENSADA', 'DESCARTADA', 'CORTESIA'],
+        default: 'PENDIENTE'
+    },
+    horasExcesoValidadas: {
+        type: Number,
+        default: 0
+    },
+    comentarioAdmin: {
+        type: String,
         default: ''
     },
     // Registro de Auditoría (Audit Trail) obligatorio para cualquier modificación o creación manual

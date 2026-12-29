@@ -7,8 +7,10 @@ const {
   getMyRecords,
   getAllRecords,
   createManualRecord,
-  updateRecord,
+    updateRecord,
+  validateExceso,
   deleteRecord,
+
   cleanOrphanRecords,
   exportCSV,
   exportPDF
@@ -25,7 +27,9 @@ router.get('/export/pdf', isAuth(['admin']), exportPDF);
 router.get('/', isAuth(['admin']), getAllRecords);
 router.post('/manual', isAuth(['admin']), createManualRecord);
 router.put('/:id', isAuth(['admin']), updateRecord);
+router.patch('/:id/validar-exceso', isAuth(['admin']), validateExceso);
 router.delete('/huerfanos', isAuth(['admin']), cleanOrphanRecords);
+
 router.delete('/:id', isAuth(['admin']), deleteRecord);
 
 module.exports = router;

@@ -215,10 +215,11 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       .localeCompare(gb.usuario?.nombre || gb.usuarioNombreSnapshot || 'Empleado eliminado');
   });
 
-  clavesOrdenadas.forEach((clave) => {
+    clavesOrdenadas.forEach((clave) => {
     const grupo = agrupadoPorEmpleadoDia[clave];
     const fechaStr = grupo.fecha;
     const regsDelDia = grupo.registros.sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
+    const tienePermisoHoy = diasPermisoMap[fechaStr];
 
     let primeraEntrada = null;
     let ultimaSalida = null;
@@ -279,17 +280,48 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       }
     });
 
-            const horasTotalesReales = Math.max(0, minutosTrabajados / 60);
-    const horasOrdinariasDia = Math.min(8, horasTotalesReales);
-    const excesoJornada = Math.max(0, horasTotalesReales - 8);
+    const horasTotalesReales = Math.max(0, minutosTrabajados / 60);
+
+    // Obtener horas de jornada teórica (según contrato/turno)
+    const horario = getHorarioUsuario(grupo.usuario);
+    let minsTeoricos = 0;
+    horario.tramos.forEach((t) => {
+      minsTeoricos += parseHHMMToMinutes(t.fin) - parseHHMMToMinutes(t.inicio);
+    });
+    const horasJornadaTeorica = minsTeoricos / 60;
+
+    // Cálculo híbrido con margen de cortesía (15 min)
+    const MARGEN_CORTESIA_HORAS = 15 / 60;
+    let excesoPendiente = 0;
+    let extrasAprobadas = 0;
+
+    // Sumar extras ya validadas por el admin
+    regsDelDia.forEach((r) => {
+      if (r.estadoExceso === 'APROBADA') extrasAprobadas += r.horasExcesoValidadas || 0;
+    });
+
+    // Calcular exceso real si no hay permisos de ausencia
+    if (!tienePermisoHoy) {
+      const diferencia = horasTotalesReales - horasJornadaTeorica;
+      if (diferencia > MARGEN_CORTESIA_HORAS) {
+        // Si el admin no ha validado nada todavía, marcar como exceso pendiente
+        const yaValidado = regsDelDia.some(
+          (r) => r.tipo === 'SALIDA' && ['APROBADA', 'COMPENSADA', 'DESCARTADA'].includes(r.estadoExceso)
+        );
+        if (!yaValidado) {
+          excesoPendiente = diferencia;
+        }
+      }
+    }
+
+    const horasOrdinariasDia = Math.min(horasJornadaTeorica, horasTotalesReales);
 
     totalHorasOrdinarias += horasOrdinariasDia;
-    totalHorasExtra += excesoJornada;
+    totalHorasExtra += extrasAprobadas;
     totalHorasTrabajadas += horasTotalesReales;
 
-    const tienePermisoHoy = diasPermisoMap[fechaStr];
-
     diasCalculados.push({
+
       fecha: fechaStr,
       usuarioId: grupo.usuarioId,
       usuarioNombre: grupo.usuario?.nombre || grupo.usuarioNombreSnapshot || 'Empleado eliminado',
@@ -297,7 +329,7 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       usuarioRol: grupo.usuario?.rol || 'operario',
       usuarioActivo: grupo.usuario ? grupo.usuario.activo !== false : false,
       esHuerfano: grupo.esHuerfano,
-      usuarioHorario: getHorarioUsuario(grupo.usuario),
+      usuarioHorario: horario,
       entrada: formatMadridTime(primeraEntrada),
       pausaInicio: formatMadridTime(primeraPausaInicio),
       pausaFin: formatMadridTime(primeraPausaFin),
@@ -305,7 +337,8 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       minutosPausa: Math.round(minutosPausa),
       horasPausa: Math.max(0, minutosPausa / 60),
       horasOrdinarias: horasOrdinariasDia,
-      horasExtra: excesoJornada,
+      horasExtra: extrasAprobadas,
+      excesoPendiente: excesoPendiente,
       totalHoras: horasTotalesReales,
       manual: tieneManual,
       cierreAutomatico: tieneCierreAutomatico,
@@ -313,7 +346,8 @@ const calcularJornadas = (registros, permisosAprobados = []) => {
       geolocalizacion: tieneGeo,
       esVacaciones: Boolean(tienePermisoHoy),
       tipoPermiso: tienePermisoHoy ? `${tienePermisoHoy.tipo} (Ausencia Justificada)` : null,
-      registros: regsDelDia
+      registros: regsDelDia,
+      incidencia: !ultimaSalida && fechaStr !== getMadridDateString() ? 'Jornada no cerrada' : null
     });
   });
 
@@ -894,8 +928,68 @@ const updateRecord = async (req, res) => {
 };
 
 // =========================================================================
+// 6B. ADMINISTRADOR: VALIDAR EXCESO DE JORNADA (HORAS EXTRA)
+// =========================================================================
+const validateExceso = async (req, res) => {
+  try {
+    const adminUser = req.user;
+    const { recordId } = req.params;
+    const { estado, horasValidadas, motivo } = req.body;
+
+    if (!['APROBADA', 'COMPENSADA', 'DESCARTADA'].includes(estado)) {
+      return res.status(400).json({ message: 'Estado de exceso no válido' });
+    }
+
+    if (!motivo || motivo.trim().length < 5) {
+      return res.status(400).json({ message: 'Se requiere una justificación detallada para la auditoría (mín. 5 caracteres)' });
+    }
+
+    const record = await TimeRecord.findById(recordId);
+    if (!record || record.tipo !== 'SALIDA') {
+      return res.status(404).json({ message: 'Registro de salida no encontrado para validar exceso.' });
+    }
+
+    const horasAnteriores = record.horasExcesoValidadas || 0;
+    const estadoAnterior = record.estadoExceso || 'PENDIENTE';
+
+    record.estadoExceso = estado;
+    record.horasExcesoValidadas = (estado === 'APROBADA' || estado === 'COMPENSADA') ? (horasValidadas || 0) : 0;
+
+    record.auditTrail.push({
+      modificadoPor: adminUser._id,
+      nombreModificador: adminUser.nombre,
+      fechaModificacion: new Date(),
+      cambio: `Validación de exceso de jornada: ${estado}`,
+      valoresAnteriores: {
+        estadoExceso: estadoAnterior,
+        horasExcesoValidadas: horasAnteriores
+      },
+      valoresNuevos: {
+        estadoExceso: estado,
+        horasExcesoValidadas: record.horasExcesoValidadas
+      },
+      motivo: motivo.trim()
+    });
+
+    await record.save();
+
+    return res.json({
+      message: `Exceso gestionado como ${estado} correctamente`,
+      fichaje: record
+    });
+  } catch (error) {
+    console.error('Error al validar exceso:', error);
+    return res.status(500).json({
+      message: 'Error al procesar la validación de horas exceso',
+      error: error.message
+    });
+  }
+};
+
+// =========================================================================
 // 7. BLOQUEO LEGAL DE ELIMINACIÓN
 // =========================================================================
+
 const deleteRecord = async (req, res) => {
   return res.status(403).json({
     message: 'PROHIBIDA LA ELIMINACIÓN DIRECTA: Conforme al Real Decreto-ley 8/2019 y art. 34.9 del Estatuto de los Trabajadores, los registros de jornada son inalterables y deben conservarse durante un mínimo de 4 años para garantizar la seguridad jurídica ante la Inspección de Trabajo. Para rectificaciones, utilice la edición auditada con motivo justificado.'
@@ -1066,8 +1160,10 @@ module.exports = {
   getAllRecords,
   createManualRecord,
   updateRecord,
+  validateExceso,
   deleteRecord,
   cleanOrphanRecords,
   exportCSV,
   exportPDF
 };
+
